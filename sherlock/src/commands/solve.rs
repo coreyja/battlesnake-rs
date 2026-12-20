@@ -1,11 +1,11 @@
-use std::{collections::HashMap, fmt::Debug};
+use std::{fmt::Debug, path::PathBuf};
 
 use battlesnake_game_types::{
-    compact_representation::{WrappedCellBoard, dimensions::Square},
-    types::{Move, SnakeIDGettableGame, SnakeId, YouDeterminableGame, build_snake_id_map},
+    compact_representation::{StandardCellBoard, WrappedCellBoard, dimensions::Square},
+    types::{SnakeIDGettableGame, SnakeId, build_snake_id_map},
 };
 use battlesnake_minimax::paranoid::{MinMaxReturn, MinimaxSnake, WrappedScore};
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Result, ensure, eyre};
 use itertools::Itertools;
 use serde_json::Value;
 
@@ -17,13 +17,17 @@ pub(crate) struct Solve {
     #[clap(short, long, value_parser)]
     game_id: String,
 
-    /// Number of times to greet
+    /// Read a local replay containing Game, LastFrame and Frames instead of fetching the engine
+    #[clap(long)]
+    replay: Option<PathBuf>,
+
+    /// Name of the snake to analyze
     #[clap(short, long, value_parser)]
     you_name: String,
 
     /// Number of turns past the last frame to check
     #[clap(short, long, value_parser, default_value_t = 20)]
-    turns_after_lose: i32,
+    turns_after_lose: u16,
 
     /// Turn to start looking back from. Uses the last turn of the game if not specified
     #[clap(short, long, value_parser)]
@@ -32,148 +36,146 @@ pub(crate) struct Solve {
 
 impl Solve {
     pub(crate) fn run(self) -> Result<()> {
-        let body: Value =
-            ureq::get(format!("https://engine.battlesnake.com/games/{}", self.game_id).as_str())
-                .call()?
-                .into_json()?;
-
-        let last_frame = &body["LastFrame"];
-        let last_turn = last_frame["Turn"].as_i64().expect("Missing Turn") as i32;
-        let mut current_turn = self.search_starting_turn.unwrap_or(last_turn - 1);
-
-        loop {
-            let current_frame = get_frame_for_turn(&self.game_id, current_turn)?;
-            let wire_game = frame_to_game(&current_frame, &body["Game"], &self.you_name);
-
-            if wire_game.is_ok() {
-                break;
-            }
-            println!("You were not alive at turn {current_turn} moving backwards");
-
-            current_turn -= 1;
-
-            if current_turn < 0 {
-                panic!("Something is wrong we made it past the end of the game");
-            }
-        }
-
-        let last_living_turn = current_turn;
-
-        println!("Ending Turn {}", &last_frame["Turn"]);
-        println!("Last Living Turn {last_living_turn}");
-
-        loop {
-            let current_frame = get_frame_for_turn(&self.game_id, current_turn)?;
-            let wire_game = frame_to_game(&current_frame, &body["Game"], &self.you_name).unwrap();
-
-            if !wire_game.is_wrapped() {
-                unimplemented!("Only implementing for wrapped games, RIGHT NOW");
-            }
-
-            let snake_ids = build_snake_id_map(&wire_game);
-            let game_info = wire_game.game.clone();
-            let game: WrappedCellBoard<u16, Square, { 11 * 11 }, 8> =
-                wire_game.as_wrapped_cell_board(&snake_ids).unwrap();
-
-            let you_id = game.you_id();
-
-            let explorer_snake =
-                MinimaxSnake::from_fn(game, game_info, current_turn, &|_| {}, "explorer");
-
-            let max_turns = (last_living_turn + 1 - current_turn + self.turns_after_lose) as usize;
-            let result = explorer_snake.deepend_minimax_to_turn(max_turns);
-
-            let score = *result.score();
-
-            if matches!(score, WrappedScore::Lose(..) | WrappedScore::Tie(..)) {
-                println!("At turn {current_turn}, there were no safe options");
-            } else if matches!(score, WrappedScore::Win(_)) {
-                println!("At turn {current_turn}, you could have won!");
-                if let MinMaxReturn::Node { options, .. } = &result {
-                    let winning_moves = options
-                        .iter()
-                        .filter(|(_, r)| matches!(r.score(), WrappedScore::Win(_)))
-                        .map(|(m, _)| *m)
-                        .collect_vec();
-
-                    println!("At turn {current_turn}, the winning moves were {winning_moves:?}",);
-                    print_moves(&result, current_turn, winning_moves[0]);
-                }
-                break;
-            } else if let MinMaxReturn::Node {
-                options,
-                moving_snake_id,
-                ..
-            } = &result
-            {
-                assert!(moving_snake_id == you_id);
-                let safe_options = options
-                    .iter()
-                    .filter(|(_, r)| matches!(r.score(), WrappedScore::Scored(_)))
-                    .collect_vec();
-                let safe_moves = safe_options.iter().map(|(m, _)| *m).collect_vec();
-
-                println!("At turn {current_turn}, the safe options were {safe_moves:?}",);
-                println!("Turn {current_turn} is the decision point");
-
-                for m in safe_moves {
-                    print_moves(&result, current_turn, m);
-                }
-
-                // let mut file = File::create("tmp.dot").unwrap();
-                // file.write_all(format!("{}", result.to_dot_graph(you_id)).as_bytes())
-                //     .unwrap();
-
-                // Command::new("dot")
-                //     .arg("-Tsvg")
-                //     .arg("-O")
-                //     .arg("tmp.dot")
-                //     .output()
-                //     .unwrap();
-                // Command::new("open").arg("tmp.dot.svg").output().unwrap();
-
-                break;
+        let body: Value = if let Some(path) = &self.replay {
+            serde_json::from_reader(std::fs::File::open(path)?)?
+        } else {
+            ureq::get(&format!(
+                "https://engine.battlesnake.com/games/{}",
+                self.game_id
+            ))
+            .call()?
+            .into_json()?
+        };
+        let info = &body["Game"];
+        ensure!(info["ID"] == self.game_id, "Game ID mismatch");
+        let last_turn = i32::try_from(
+            body["LastFrame"]["Turn"]
+                .as_i64()
+                .ok_or_else(|| eyre!("Missing last turn"))?,
+        )?;
+        let start = self.search_starting_turn.unwrap_or(last_turn - 1);
+        ensure!(
+            (0..last_turn).contains(&start),
+            "Expected a starting turn before {last_turn}"
+        );
+        let mut last_living = None;
+        println!("Ending Turn {last_turn}");
+        for turn in (0..=start).rev() {
+            let fetched;
+            let frame = if self.replay.is_some() {
+                replay_frame(&body, turn)?
             } else {
-                panic!("We shouldn't ever have a leaf here")
+                fetched = get_frame_for_turn(&self.game_id, turn)?;
+                &fetched
+            };
+            // frame_to_game falls back to the first live snake for spectators.
+            let snakes = frame["Snakes"]
+                .as_array()
+                .ok_or_else(|| eyre!("Missing snakes"))?;
+            let mut matches = snakes
+                .iter()
+                .filter(|s| s["Name"] == self.you_name && s["Death"].is_null());
+            if matches.next().is_none() {
+                ensure!(last_living.is_none(), "Snake missing at turn {turn}");
+                continue;
             }
-
-            current_turn -= 1;
+            ensure!(matches.next().is_none(), "Ambiguous snake name");
+            let wire = frame_to_game(frame, info, &self.you_name)?;
+            ensure!(
+                wire.turn == turn && wire.you.name == self.you_name,
+                "Wrong frame or snake"
+            );
+            ensure!(
+                wire.board.width == 11 && wire.board.height == 11 && wire.board.snakes.len() <= 8,
+                "Expected 11x11 with up to 8 snakes"
+            );
+            let last = *last_living.get_or_insert_with(|| {
+                println!("Last Living Turn {turn}");
+                turn
+            });
+            let depth = (last + 1 - turn) as usize + usize::from(self.turns_after_lose);
+            let ids = build_snake_id_map(&wire);
+            let found = if wire.is_wrapped() {
+                let board: WrappedCellBoard<u16, Square, 121, 8> =
+                    wire.as_wrapped_cell_board(&ids).map_err(|e| eyre!("{e}"))?;
+                let search = MinimaxSnake::from_fn(board, wire.game, turn, &|_| {}, "explorer");
+                report(&search.deepend_minimax_to_turn(depth), turn)
+            } else {
+                ensure!(
+                    wire.game.ruleset.name == "standard",
+                    "Expected Standard or Wrapped"
+                );
+                let board: StandardCellBoard<u16, Square, 121, 8> =
+                    wire.as_cell_board(&ids).map_err(|e| eyre!("{e}"))?;
+                let search = MinimaxSnake::from_fn(board, wire.game, turn, &|_| {}, "explorer");
+                report(&search.deepend_minimax_to_turn(depth), turn)
+            };
+            if found {
+                return Ok(());
+            }
         }
-
+        ensure!(
+            last_living.is_some(),
+            "No living snake named {}",
+            self.you_name
+        );
+        println!("No safe decision found");
         Ok(())
     }
 }
 
-fn print_moves<GameType, ScoreType>(
-    result: &MinMaxReturn<GameType, ScoreType>,
-    current_turn: i32,
-    m: Move,
-) where
-    GameType: SnakeIDGettableGame<SnakeIDType = SnakeId> + Debug + Clone,
-    ScoreType: Copy + Ord + Debug,
+fn replay_frame(body: &Value, turn: i32) -> Result<&Value> {
+    body["Frames"]
+        .as_array()
+        .and_then(|frames| frames.iter().find(|f| f["Turn"] == turn))
+        .ok_or_else(|| eyre!("Missing replay turn {turn}"))
+}
+
+fn report<G>(result: &MinMaxReturn<G, ()>, turn: i32) -> bool
+where
+    G: SnakeIDGettableGame<SnakeIDType = SnakeId> + Clone + Debug,
 {
-    let all_snake_path = result.chosen_route();
-    let sids = all_snake_path
+    let MinMaxReturn::Node {
+        options,
+        moving_snake_id,
+        ..
+    } = result
+    else {
+        return false;
+    };
+    let safe = options
         .iter()
-        .map(|(sid, _)| sid)
-        .unique()
+        .filter(|(_, r)| matches!(r.score(), WrappedScore::Win(_) | WrappedScore::Scored(_)))
         .collect_vec();
-    let mut paths_per_snake: HashMap<SnakeId, Vec<Move>> = HashMap::new();
-    for &sid in &sids {
-        let path = all_snake_path
-            .iter()
-            .filter(|(s, _)| s == sid)
-            .map(|(_, p)| p)
-            .cloned()
-            .collect_vec();
-        paths_per_snake.insert(*sid, path);
+    if safe.is_empty() {
+        println!("At turn {turn}, there were no safe options");
+        return false;
     }
     println!(
-        "At turn {current_turn}, the {m} path takes {} turn lookahead:",
-        all_snake_path.len() / sids.len()
+        "At turn {turn}, the safe options were {:?}",
+        safe.iter().map(|(m, _)| *m).collect_vec()
     );
-    for (sid, path) in paths_per_snake {
-        println!("{sid:?}: {}", path.iter().join(", "));
+    println!("Turn {turn} is the decision point");
+    for (m, child) in safe {
+        // chosen_route on the root always follows the first option.
+        let mut route = child.chosen_route();
+        route.insert(0, (*moving_snake_id, *m));
+        println!("At turn {turn}, {m} scores {:?}", child.score());
+        for sid in route.iter().map(|(sid, _)| sid).unique() {
+            let who = if sid == moving_snake_id {
+                "you"
+            } else {
+                "opponent"
+            };
+            println!(
+                "{who} {sid:?}: {}",
+                route
+                    .iter()
+                    .filter(|(s, _)| s == sid)
+                    .map(|(_, m)| m)
+                    .join(", ")
+            );
+        }
     }
-    println!()
+    true
 }
