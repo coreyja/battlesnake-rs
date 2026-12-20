@@ -47,3 +47,18 @@ We can navigate to something like the following to view a game we have saved in 
 ```
 https://board.battlesnake.com/?engine=http://localhost:8085&game=GAME_ID
 ```
+
+### Solve a local Arena replay
+
+Save the Arena game endpoint's JSON with a top-level `Frames` array from the
+frames endpoint. Include every turn from the earliest position you want to
+check up to the last living turn. Frame numbers can start above zero.
+
+```sh
+sherlock solve --game-id GAME_ID --replay replay.json --you-name SNAKE_NAME --turns-after-lose 1
+```
+
+The search walks backward on 11×11 Standard or Wrapped boards. A scored
+line survives the search horizon against the modeled opponent. It does
+not predict a win or model random food spawns. Start with a small horizon.
+The tree can grow quickly even in Duels.
